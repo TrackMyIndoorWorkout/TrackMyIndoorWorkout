@@ -9,7 +9,9 @@ import '../devices/device_fourcc.dart';
 import '../preferences/activity_upload_description.dart';
 import '../preferences/activity_upload_title.dart';
 import '../upload/constants.dart';
+import '../upload/dreeve/dreeve_service.dart';
 import '../upload/strava/constants.dart';
+import '../upload/suunto/constants.dart';
 import '../upload/training_peaks/constants.dart';
 import '../upload/under_armour/constants.dart';
 import '../utils/constants.dart';
@@ -52,6 +54,8 @@ class Activity {
   int trainingPeaksWorkoutId;
   String trainingPeaksFileTrackingUuid;
   int stravaActivityId;
+  bool dreeveUploaded;
+  String dreeveUploadIdentifier;
 
   String get elapsedString => Duration(seconds: elapsed).toDisplay();
   String get movingTimeString => Duration(milliseconds: movingTime).toDisplay();
@@ -80,6 +84,8 @@ class Activity {
     this.trainingPeaksUploaded = false,
     this.trainingPeaksWorkoutId = 0,
     this.trainingPeaksFileTrackingUuid = "",
+    this.dreeveUploaded = false,
+    this.dreeveUploadIdentifier = "",
     required this.fourCC,
     required this.sport,
     required this.powerFactor,
@@ -139,6 +145,53 @@ class Activity {
     trainingPeaksUploaded = true;
   }
 
+  void clearTrainingPeaksUpload() {
+    trainingPeaksFileTrackingUuid = "";
+    trainingPeaksWorkoutId = 0;
+    trainingPeaksUploaded = false;
+  }
+
+  void clearUnderArmourUpload() {
+    uaWorkoutId = 0;
+    underArmourUploaded = false;
+  }
+
+  void clearStravaUpload() {
+    stravaId = 0;
+    stravaActivityId = 0;
+    uploaded = false;
+  }
+
+  void clearDreeveUpload() {
+    dreeveUploaded = false;
+    dreeveUploadIdentifier = "";
+  }
+
+  void clearUpload(String portalName) {
+    switch (portalName) {
+      case suuntoChoice:
+        clearSuuntoUpload();
+        break;
+      case trainingPeaksChoice:
+        clearTrainingPeaksUpload();
+        break;
+      case underArmourChoice:
+        clearUnderArmourUpload();
+        break;
+      case stravaChoice:
+        clearStravaUpload();
+        break;
+      case dreeveChoice:
+        clearDreeveUpload();
+        break;
+    }
+  }
+
+  void markDreeveUploaded([String uploadIdentifier = ""]) {
+    dreeveUploaded = true;
+    dreeveUploadIdentifier = uploadIdentifier;
+  }
+
   bool isUploaded(String portalName) {
     switch (portalName) {
       case suuntoChoice:
@@ -147,8 +200,14 @@ class Activity {
         return underArmourUploaded;
       case trainingPeaksChoice:
         return trainingPeaksUploaded;
+      case dreeveChoice:
+        return dreeveUploaded;
       case anyChoice:
-        return uploaded || suuntoUploaded || underArmourUploaded || trainingPeaksUploaded;
+        return uploaded ||
+            suuntoUploaded ||
+            underArmourUploaded ||
+            trainingPeaksUploaded ||
+            dreeveUploaded;
       case stravaChoice:
       default:
         return uploaded;
@@ -158,11 +217,13 @@ class Activity {
   bool isSpecificWorkoutUrl(String portalName) {
     switch (portalName) {
       case suuntoChoice:
-        return suuntoWorkoutUrl.isNotEmpty && suuntoUploadIdentifier.isNotEmpty;
+        return suuntoWorkoutUrl.isNotEmpty || suuntoUploadIdentifier.isNotEmpty;
       case underArmourChoice:
         return uaWorkoutId > 0;
       case trainingPeaksChoice:
         return false;
+      case dreeveChoice:
+        return dreeveUploadIdentifier.isNotEmpty;
       case stravaChoice:
         return stravaActivityId > 0;
       default:
@@ -173,11 +234,26 @@ class Activity {
   String workoutUrl(String portalName) {
     switch (portalName) {
       case suuntoChoice:
-        return "$suuntoWorkoutUrl$suuntoUploadIdentifier";
+        if (suuntoWorkoutUrl.isNotEmpty) {
+          if (suuntoWorkoutUrl.endsWith("/")) {
+            return "$suuntoWorkoutUrl$suuntoUploadIdentifier";
+          }
+          return suuntoWorkoutUrl;
+        }
+        if (suuntoUploadIdentifier.isNotEmpty) {
+          return "https://maps.suunto.com/move/$suuntoUploadIdentifier";
+        }
+        return suuntoPortalUrl;
       case underArmourChoice:
         return "$underArmourWorkoutUrlBase$uaWorkoutId";
       case trainingPeaksChoice:
         return trainingPeaksPortalUrl;
+      case dreeveChoice:
+        final serverUrl = DreeveService.getServerUrl();
+        if (dreeveUploadIdentifier.isNotEmpty) {
+          return "$serverUrl/activity/$dreeveUploadIdentifier";
+        }
+        return serverUrl;
       case stravaChoice:
         if (stravaActivityId > 0) {
           return "$stravaActivityUrlBase$stravaActivityId";
@@ -204,7 +280,7 @@ class Activity {
   }
 
   String uniqueIntegrationString() {
-    return "$id $stravaId $suuntoUploadIdentifier $uaWorkoutId $trainingPeaksWorkoutId";
+    return "$id $stravaId $suuntoUploadIdentifier $uaWorkoutId $trainingPeaksWorkoutId $dreeveUploadIdentifier";
   }
 
   WorkoutSummary getWorkoutSummary(String manufacturer) {
@@ -232,9 +308,12 @@ class Activity {
         .replaceAll("{time}", DateFormat.Hms().format(start));
   }
 
-  String getTitle(bool moderated) {
+  String getTitle(bool moderated, {String? customTitleTemplate}) {
     String title =
-        Get.find<BasePrefService>().get<String>(activityUploadTitleTag) ??
+        customTitleTemplate ??
+        (Get.isRegistered<BasePrefService>()
+            ? Get.find<BasePrefService>().get<String>(activityUploadTitleTag)
+            : null) ??
         activityUploadTitleDefault;
     if (title.isEmpty) {
       title = activityUploadTitleDefault;
@@ -243,9 +322,12 @@ class Activity {
     return substituteTemplate(title, moderated);
   }
 
-  String getDescription(bool moderated) {
+  String getDescription(bool moderated, {String? customDescriptionTemplate}) {
     String description =
-        Get.find<BasePrefService>().get<String>(activityUploadDescriptionTag) ??
+        customDescriptionTemplate ??
+        (Get.isRegistered<BasePrefService>()
+            ? Get.find<BasePrefService>().get<String>(activityUploadDescriptionTag)
+            : null) ??
         activityUploadDescriptionDefault;
     if (description.isEmpty) {
       description = activityUploadDescriptionDefault;

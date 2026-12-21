@@ -41,8 +41,9 @@ class ActivityDetailRowBase extends StatelessWidget {
     if (forceOneLine) {
       row.add(
         Expanded(
-          child: TextOneLine(
+          child: Text(
             text,
+            maxLines: 1,
             style: textStyle,
             textAlign: TextAlign.right,
             overflow: TextOverflow.ellipsis,

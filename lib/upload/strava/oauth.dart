@@ -6,13 +6,14 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
-import 'package:pref/pref.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../utils/constants.dart';
+import '../secure_token_storage.dart';
 import 'constants.dart';
 import 'fault.dart';
+import 'strava.dart';
 import 'strava_status_code.dart';
 import 'strava_token.dart';
 
@@ -21,6 +22,7 @@ import 'strava_token.dart';
 ///===========================================
 mixin Auth {
   StreamController<String> onCodeReceived = StreamController<String>.broadcast();
+  SecureTokenStorage get _secureTokenStorage => SecureTokenStorage.resolve();
 
   Future<void> registerToken(
     String? token,
@@ -51,11 +53,13 @@ mixin Auth {
 
   /// Save the token and the expiry date
   Future<void> _saveToken(String? token, String? refreshToken, int? expire, String? scope) async {
-    final prefService = Get.find<BasePrefService>();
-    await prefService.set<String>(stravaAccessTokenTag, token ?? '');
-    await prefService.set<String>(stravaRefreshTokenTag, refreshToken ?? '');
-    await prefService.set<int>(stravaExpiresAtTag, expire ?? 0); // Stored in seconds
-    await prefService.set<String>(stravaTokenScopeTag, scope ?? '');
+    await _secureTokenStorage.writeOrDelete(stravaAccessTokenTag, token);
+    await _secureTokenStorage.writeOrDelete(stravaRefreshTokenTag, refreshToken);
+    await _secureTokenStorage.writeOrDelete(
+      stravaExpiresAtTag,
+      expire != null && expire > 0 ? expire.toString() : null,
+    ); // Stored in seconds
+    await _secureTokenStorage.writeOrDelete(stravaTokenScopeTag, scope);
     await registerToken(token, refreshToken, expire, scope);
     debugPrint('token saved!!!');
   }
@@ -65,16 +69,16 @@ mixin Auth {
   /// And refreshToken as well
   /// Stored them in Get StravaToken
   ///
-  Future<StravaToken> _getStoredToken() async {
+  Future<StravaToken> _getStoredToken({String? preloadedAccessToken}) async {
     var localToken = StravaToken();
     debugPrint('Entering _getStoredToken');
 
     try {
-      final prefService = Get.find<BasePrefService>();
-      localToken.accessToken = prefService.get<String>(stravaAccessTokenTag);
-      localToken.refreshToken = prefService.get<String>(stravaRefreshTokenTag);
-      localToken.expiresAt = prefService.get<int>(stravaExpiresAtTag);
-      localToken.scope = prefService.get<String>(stravaTokenScopeTag);
+      localToken.accessToken =
+          preloadedAccessToken ?? await _secureTokenStorage.read(stravaAccessTokenTag);
+      localToken.refreshToken = await _secureTokenStorage.read(stravaRefreshTokenTag);
+      localToken.expiresAt = int.tryParse(await _secureTokenStorage.read(stravaExpiresAtTag) ?? '');
+      localToken.scope = await _secureTokenStorage.read(stravaTokenScopeTag);
 
       // load the data into Get
       await registerToken(
@@ -198,15 +202,55 @@ mixin Auth {
 ***/
   }
 
-  Future<bool> hasValidToken() async {
-    final prefService = Get.find<BasePrefService>();
-    String? accessToken = prefService.get<String>(stravaAccessTokenTag);
+  Future<bool> hasValidToken([String? clientId, String? secret]) async {
+    final String? accessToken = await _secureTokenStorage.read(stravaAccessTokenTag);
     if (accessToken == null || accessToken.isEmpty || accessToken == "null") {
       return false;
     }
-    final StravaToken tokenStored = await _getStoredToken();
-    accessToken = tokenStored.accessToken;
-    return (accessToken?.length ?? 0) > 0;
+    final StravaToken tokenStored = await _getStoredToken(preloadedAccessToken: accessToken);
+    final resolvedToken = tokenStored.accessToken;
+    if (resolvedToken == null || resolvedToken.isEmpty || resolvedToken == "null") {
+      return false;
+    }
+
+    if (!_isTokenExpired(tokenStored)) {
+      return true;
+    }
+
+    // Token is expired. Try silent refresh if refresh token and credentials are available.
+    final effectiveClientId = clientId ?? (this is Strava ? (this as Strava).clientId : null);
+    final effectiveSecret = secret ?? (this is Strava ? (this as Strava).secret : null);
+    final refreshToken = tokenStored.refreshToken;
+
+    if (effectiveClientId != null &&
+        effectiveSecret != null &&
+        refreshToken != null &&
+        refreshToken.isNotEmpty &&
+        refreshToken != "0" &&
+        refreshToken != "null") {
+      debugPrint('Strava access token expired, attempting silent refresh');
+      final refreshAnswer = await _getNewAccessToken(
+        effectiveClientId,
+        effectiveSecret,
+        refreshToken,
+      );
+      if (refreshAnswer.fault != null &&
+          refreshAnswer.fault!.statusCode >= 200 &&
+          refreshAnswer.fault!.statusCode < 300 &&
+          refreshAnswer.accessToken != null &&
+          refreshAnswer.accessToken!.isNotEmpty) {
+        await _saveToken(
+          refreshAnswer.accessToken,
+          refreshAnswer.refreshToken ?? refreshToken,
+          refreshAnswer.expiresAt,
+          tokenStored.scope,
+        );
+        debugPrint('Strava token refreshed successfully in hasValidToken');
+        return true;
+      }
+    }
+
+    return false;
   }
 
   /// Do Strava Authentication.
@@ -366,12 +410,12 @@ mixin Auth {
     return (answer);
   }
 
-  /// Return true the expiry date is passed
+  /// Return true if the expiry date is passed or within the clock skew window.
   ///
   /// Otherwise return false
   ///
   /// including when there is no token yet
-  bool _isTokenExpired(StravaToken token) {
+  bool _isTokenExpired(StravaToken token, {int clockSkewSeconds = 60}) {
     debugPrint(
       ' current Epoch time ${DateTime.now().millisecondsSinceEpoch ~/ 1000}'
       ' exp. time: ${token.expiresAt}',
@@ -382,7 +426,7 @@ mixin Auth {
       return false;
     }
 
-    if (token.expiresAt! * 1000 < DateTime.now().millisecondsSinceEpoch) {
+    if ((token.expiresAt! - clockSkewSeconds) * 1000 < DateTime.now().millisecondsSinceEpoch) {
       return true;
     } else {
       return false;
@@ -403,14 +447,19 @@ mixin Auth {
     // If header is not "empty"
     if (header.containsKey('88') == false) {
       debugPrint('request $deauthorizationEndpoint');
-      final rep = await http.post(Uri.parse(deauthorizationEndpoint), headers: header);
-      if (rep.statusCode >= 200 && rep.statusCode < 300) {
-        debugPrint('DeAuthorize done');
-        debugPrint('response ${rep.body}');
-        fault.statusCode = StravaStatusCode.statusOk;
-        fault.message = 'DeAuthorize done';
-      } else {
-        debugPrint('Problem in deAuthorize request');
+      try {
+        final rep = await http.post(Uri.parse(deauthorizationEndpoint), headers: header);
+        if (rep.statusCode >= 200 && rep.statusCode < 300) {
+          debugPrint('DeAuthorize done');
+          debugPrint('response ${rep.body}');
+          fault.statusCode = StravaStatusCode.statusOk;
+          fault.message = 'DeAuthorize done';
+        } else {
+          debugPrint('Problem in deAuthorize request');
+          fault.statusCode = StravaStatusCode.statusDeAuthorizeError;
+        }
+      } catch (e) {
+        debugPrint('Exception in deAuthorize request: $e');
         fault.statusCode = StravaStatusCode.statusDeAuthorizeError;
       }
     } else {

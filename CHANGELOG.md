@@ -1,9 +1,25 @@
+## 2.0.164
+* Feat: allow uploading and exporting workouts as virtual activities (VirtualRide, VirtualRun, VirtualRow / FIT virtual_activity) with global preference and inline toggles (#564)
+* Feat: add Dreeve self-hosted / cloud upload portal integration (#595)
+* Feat: introduce non-blocking UploadManager with background isolate FIT generation and WorkManager persistent retry queue (#261)
+* Feat: introduce ExportManager to offload workout file generation and I/O to background isolates (#603)
+* Feat: migrate OAuth token storage (Strava, Suunto, TrainingPeaks, Under Armour) to encrypted flutter_secure_storage with transparent migration (by Niko Savola, #592)
+* Feat: add debug actions bottom sheet menu to the activity details wrench icon
+* Feat: improve Full Android Watch (FAW) and split-screen layout detection (#587)
+* Fix: improve upload resiliency, status polling, error state cleanup, URL generation, and silent OAuth token refresh across Strava, Suunto, TrainingPeaks, and Under Armour (#600, #601)
+* Fix: resolve isolate crashes in JsonExport and WorkManager headless execution (#261)
+* Fix: pin pref package and restore standard Material widgets for preference screens (#602)
+* Fix: adapt BrandIcons for final IconData in newer Flutter SDK and update ProGuard rules for release builds
+* Refactor: migrate from flex_color_scheme to built-in ThemeData and replace TextOneLine with standard Text(maxLines: 1)
+* Chore: upgrade Android build toolchain to AGP 9.1.0, Gradle 9.3.1, Kotlin 2.4.0, and compileSdk 37
+* Chore: upgrade Flutter SDK (3.47.9), Dart (3.13.7), Isar (isar_community 3.4.1), and numerous plugins
+
 ## 2.0.163
-* Replace watch icon with access_time_filled
-* Add icons to the legend on the Activity list and the Recording screens
-* Legend dialog screen height adjustment
+* Feat: replace watch icon with access_time_filled
+* Feat: add icons to the legend on the Activity list and the Recording screens
+* Feat: legend dialog screen height adjustment
 * Fix: isar community package transition
-* Fix: Recreate the whole Android platform port to fix compilation (Isar or Flutter sticks to NDK 28.2.13676358)
+* Fix: recreate the whole Android platform port to fix compilation (Isar or Flutter sticks to NDK 28.2.13676358)
 * Chore: Refactor the recording screen into a separate directory, factor the measurmeent row into separate widget
 * Feat: being able to see the measurement graph all the way to 5 minutes
 * Feat: color the measurement icon and unit the same as the value when the row is zone colored to avoid low contrasts
@@ -13,14 +29,14 @@
 * Feat: configurable pages for very small screens (Full Android Watches / FAW)
 * Feat: checking location permissions and care about GPS on Android 11 (SDK level 30) and earlier devices (Full Android Watches / FAW)
 * Feat: RSC data rule relaxation to allow extra bytes for Stryd
-* Fix: CardioStrong IB50 seems to 1/10th mismeaure distance, fixes #582
+* Fix: CardioStrong IB50 seems to 1/10th mismeaure distance
 * Feat: Add live display of Treadmill Inclination (by David C)
 * Feat: Refactor to handle sentinel values as per the FTMS standard specification (by David C)
 * Fix: Rowing Machine Stroke Rate Spikes (by David C)
 * Fix: "Null check operator used on a null value" - possibly because navigating away, one of Stefan Gruber's DebugLog about disconnecting cross trainer
 * Fix: treat fitness machine violating the specification returned a truncated payload for readFeatures, fixes (for Spirit XBR55 of David Offutt)
-* Upgrade Flutter SDK and Dart many times
-* Upgrade numerous plugins many times
+* Chore: Upgrade Flutter SDK and Dart many times
+* Chore: Upgrade numerous plugins many times
 
 ## 2.0.162
 * Bug fix: cadence stats (avg / max) were not displaying during recording

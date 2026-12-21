@@ -37,8 +37,9 @@ class ActivityDetailCardHeaderRow extends StatelessWidget {
           themeManager.getBlueIcon(icon, iconSize),
           Text(statName, style: unitStyle),
           const Spacer(),
-          TextOneLine(
+          Text(
             text,
+            maxLines: 1,
             style: textStyle,
             textAlign: TextAlign.left,
             overflow: TextOverflow.ellipsis,

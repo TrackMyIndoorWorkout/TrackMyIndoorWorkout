@@ -22,7 +22,12 @@ import 'preferences/log_level.dart';
 import 'track_my_indoor_exercise_app.dart';
 import 'ui/models/advertisement_cache.dart';
 import 'ui/models/progress_state.dart';
+import 'upload/background/workmanager_dispatcher.dart';
+import 'upload/secure_token_storage.dart';
+import 'upload/upload_manager.dart';
 import 'utils/address_names.dart';
+import 'utils/constants.dart';
+import 'utils/display.dart';
 import 'utils/init_preferences.dart';
 import 'utils/logging.dart';
 
@@ -30,8 +35,10 @@ void main() async {
   runZonedGuarded<Future<void>>(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
+      await initWatchInfo();
 
       final byteData = await rootBundle.load('assets/timezones_10y.tzf');
+
       tz.initializeDatabase(byteData.buffer.asUint8List());
 
       final prefService = await initPreferences();
@@ -59,11 +66,16 @@ void main() async {
       Get.put<AdvertisementCache>(AdvertisementCache(), permanent: true);
       Get.put<AddressNames>(AddressNames(), permanent: true);
       Get.put<ProgressState>(ProgressState(), permanent: true);
+      Get.put<SecureTokenStorage>(SecureTokenStorage(), permanent: true);
+      Get.put<UploadManager>(UploadManager(), permanent: true);
 
-      PackageInfo.fromPlatform().then((PackageInfo packageInfo) {
-        Get.put<PackageInfo>(packageInfo, permanent: true);
-        Logging().logVersion(packageInfo);
-      });
+      if (!testing) {
+        WorkmanagerService.initialize();
+      }
+
+      final packageInfo = await PackageInfo.fromPlatform();
+      Get.put<PackageInfo>(packageInfo, permanent: true);
+      Logging().logVersion(packageInfo);
 
       runApp(TrackMyIndoorExerciseApp(prefService: prefService));
     },

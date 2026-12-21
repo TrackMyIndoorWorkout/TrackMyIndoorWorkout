@@ -5,12 +5,13 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
-import 'package:pref/pref.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../utils/constants.dart';
+import '../secure_token_storage.dart';
 import 'constants.dart';
+import 'training_peaks.dart';
 import 'training_peaks_token.dart';
 
 ///===========================================
@@ -18,6 +19,7 @@ import 'training_peaks_token.dart';
 ///===========================================
 mixin Auth {
   StreamController<String> onCodeReceived = StreamController<String>.broadcast();
+  SecureTokenStorage get _secureTokenStorage => SecureTokenStorage.resolve();
 
   String getUrlBase(bool oAuthOrApi) {
     return oAuthOrApi ? tpProductionOAuthUrlBase : tpProductionApiUrlBase;
@@ -52,11 +54,13 @@ mixin Auth {
 
   /// Save the token and the expiry date
   Future<void> _saveToken(String? token, String? refreshToken, int? expire, String? scope) async {
-    final prefService = Get.find<BasePrefService>();
-    await prefService.set<String>(trainingPeaksAccessTokenTag, token ?? '');
-    await prefService.set<String>(trainingPeaksRefreshTokenTag, refreshToken ?? '');
-    await prefService.set<int>(trainingPeaksExpiresAtTag, expire ?? 0); // Stored in seconds
-    await prefService.set<String>(trainingPeaksTokenScopeTag, scope ?? '');
+    await _secureTokenStorage.writeOrDelete(trainingPeaksAccessTokenTag, token);
+    await _secureTokenStorage.writeOrDelete(trainingPeaksRefreshTokenTag, refreshToken);
+    await _secureTokenStorage.writeOrDelete(
+      trainingPeaksExpiresAtTag,
+      expire != null && expire > 0 ? expire.toString() : null,
+    ); // Stored in seconds
+    await _secureTokenStorage.writeOrDelete(trainingPeaksTokenScopeTag, scope);
     await registerToken(token, refreshToken, expire, scope);
     debugPrint('token saved!!!');
   }
@@ -66,16 +70,18 @@ mixin Auth {
   /// And refreshToken as well
   /// Stored them in Get TrainingPeaksToken
   ///
-  Future<TrainingPeaksToken> _getStoredToken() async {
+  Future<TrainingPeaksToken> _getStoredToken({String? preloadedAccessToken}) async {
     var localToken = TrainingPeaksToken();
     debugPrint('Entering _getStoredToken');
 
     try {
-      final prefService = Get.find<BasePrefService>();
-      localToken.accessToken = prefService.get<String>(trainingPeaksAccessTokenTag);
-      localToken.refreshToken = prefService.get<String>(trainingPeaksRefreshTokenTag);
-      localToken.expiresAt = prefService.get<int>(trainingPeaksExpiresAtTag);
-      localToken.scope = prefService.get<String>(trainingPeaksTokenScopeTag);
+      localToken.accessToken =
+          preloadedAccessToken ?? await _secureTokenStorage.read(trainingPeaksAccessTokenTag);
+      localToken.refreshToken = await _secureTokenStorage.read(trainingPeaksRefreshTokenTag);
+      localToken.expiresAt = int.tryParse(
+        await _secureTokenStorage.read(trainingPeaksExpiresAtTag) ?? '',
+      );
+      localToken.scope = await _secureTokenStorage.read(trainingPeaksTokenScopeTag);
 
       // load the data into Get
       await registerToken(
@@ -153,15 +159,57 @@ mixin Auth {
     );
   }
 
-  Future<bool> hasValidToken() async {
-    final prefService = Get.find<BasePrefService>();
-    String? accessToken = prefService.get<String>(trainingPeaksAccessTokenTag);
+  Future<bool> hasValidToken([String? clientId, String? secret]) async {
+    final String? accessToken = await _secureTokenStorage.read(trainingPeaksAccessTokenTag);
     if (accessToken == null || accessToken.isEmpty || accessToken == "null") {
       return false;
     }
-    final TrainingPeaksToken tokenStored = await _getStoredToken();
-    accessToken = tokenStored.accessToken;
-    return (accessToken?.length ?? 0) > 0;
+    final TrainingPeaksToken tokenStored = await _getStoredToken(preloadedAccessToken: accessToken);
+    final resolvedToken = tokenStored.accessToken;
+    if (resolvedToken == null || resolvedToken.isEmpty || resolvedToken == "null") {
+      return false;
+    }
+
+    if (!_isTokenExpired(tokenStored)) {
+      return true;
+    }
+
+    // Token is expired. Try silent refresh if refresh token and credentials are available.
+    final effectiveClientId =
+        clientId ?? (this is TrainingPeaks ? (this as TrainingPeaks).clientId : null);
+    final effectiveSecret =
+        secret ?? (this is TrainingPeaks ? (this as TrainingPeaks).secret : null);
+    final refreshToken = tokenStored.refreshToken;
+
+    if (effectiveClientId != null &&
+        effectiveSecret != null &&
+        refreshToken != null &&
+        refreshToken.isNotEmpty &&
+        refreshToken != "0" &&
+        refreshToken != "null") {
+      debugPrint('TrainingPeaks access token expired, attempting silent refresh');
+      final refreshAnswer = await _getNewAccessToken(
+        effectiveClientId,
+        effectiveSecret,
+        refreshToken,
+      );
+      if (refreshAnswer.statusCode != null &&
+          refreshAnswer.statusCode! >= 200 &&
+          refreshAnswer.statusCode! < 300 &&
+          refreshAnswer.accessToken != null &&
+          refreshAnswer.accessToken!.isNotEmpty) {
+        await _saveToken(
+          refreshAnswer.accessToken,
+          refreshAnswer.refreshToken ?? refreshToken,
+          refreshAnswer.expiresAt,
+          tokenStored.scope,
+        );
+        debugPrint('TrainingPeaks token refreshed successfully in hasValidToken');
+        return true;
+      }
+    }
+
+    return false;
   }
 
   /// Do Training Peaks Authentication.
@@ -338,7 +386,12 @@ mixin Auth {
   /// Otherwise return false
   ///
   /// including when there is no token yet
-  bool _isTokenExpired(TrainingPeaksToken token) {
+  /// Return true if the expiry date is passed or within the clock skew window.
+  ///
+  /// Otherwise return false
+  ///
+  /// including when there is no token yet
+  bool _isTokenExpired(TrainingPeaksToken token, {int clockSkewSeconds = 60}) {
     debugPrint(
       ' current Epoch time ${DateTime.now().millisecondsSinceEpoch ~/ 1000}'
       ' exp. time: ${token.expiresAt}',
@@ -349,7 +402,7 @@ mixin Auth {
       return false;
     }
 
-    if (token.expiresAt! * 1000 < DateTime.now().millisecondsSinceEpoch) {
+    if ((token.expiresAt! - clockSkewSeconds) * 1000 < DateTime.now().millisecondsSinceEpoch) {
       return true;
     } else {
       return false;
@@ -369,22 +422,28 @@ mixin Auth {
     // If header is "empty"
     if (header.containsKey('88')) {
       debugPrint('Access token seems to be already cleared');
+      await _saveToken(null, null, null, null);
       return true;
     }
 
     final deAuthorizeUrl = getUrlBase(true) + deauthorizationPath;
 
     debugPrint('request $deAuthorizeUrl');
-    final response = await http.post(Uri.parse(deAuthorizeUrl), headers: header);
     bool success = false;
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      debugPrint('DeAuthorize done');
-      debugPrint('response ${response.body}');
-      success = true;
-    } else {
-      debugPrint('Error while deauthorizing');
+    try {
+      final response = await http.post(Uri.parse(deAuthorizeUrl), headers: header);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        debugPrint('DeAuthorize done');
+        debugPrint('response ${response.body}');
+        success = true;
+      } else {
+        debugPrint('Error while deauthorizing: ${response.statusCode}');
+      }
+    } catch (e) {
+      debugPrint('Exception while deauthorizing: $e');
+    } finally {
+      await _saveToken(null, null, null, null);
     }
-    await _saveToken(null, null, null, null);
 
     return success;
   }

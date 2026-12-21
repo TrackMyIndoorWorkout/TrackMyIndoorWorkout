@@ -5,12 +5,13 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
-import 'package:pref/pref.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../utils/constants.dart';
+import '../secure_token_storage.dart';
 import 'constants.dart';
+import 'suunto.dart';
 import 'suunto_token.dart';
 
 ///===========================================
@@ -18,6 +19,7 @@ import 'suunto_token.dart';
 ///===========================================
 mixin Auth {
   StreamController<String> onCodeReceived = StreamController<String>.broadcast();
+  SecureTokenStorage get _secureTokenStorage => SecureTokenStorage.resolve();
 
   Future<void> registerToken(String? token, String? refreshToken, int? expire) async {
     if (Get.isRegistered<SuuntoToken>()) {
@@ -37,10 +39,12 @@ mixin Auth {
 
   /// Save the token and the expiry date
   Future<void> _saveToken(String? token, String? refreshToken, int? expire) async {
-    final prefService = Get.find<BasePrefService>();
-    await prefService.set<String>(suuntoAccessTokenTag, token ?? '');
-    await prefService.set<String>(suuntoRefreshTokenTag, refreshToken ?? '');
-    await prefService.set<int>(suuntoExpiresAtTag, expire ?? 0); // Stored in seconds
+    await _secureTokenStorage.writeOrDelete(suuntoAccessTokenTag, token);
+    await _secureTokenStorage.writeOrDelete(suuntoRefreshTokenTag, refreshToken);
+    await _secureTokenStorage.writeOrDelete(
+      suuntoExpiresAtTag,
+      expire != null && expire > 0 ? expire.toString() : null,
+    ); // Stored in seconds
     await registerToken(token, refreshToken, expire);
     debugPrint('token saved!!!');
   }
@@ -50,16 +54,16 @@ mixin Auth {
   /// And refreshToken as well
   /// Stored them in Get SuuntoToken
   ///
-  Future<SuuntoToken> _getStoredToken() async {
+  Future<SuuntoToken> _getStoredToken({String? preloadedAccessToken}) async {
     var localToken = SuuntoToken();
     debugPrint('Entering _getStoredToken');
 
     try {
-      final prefService = Get.find<BasePrefService>();
-      localToken.accessToken = prefService.get<String>(suuntoAccessTokenTag);
-      localToken.refreshToken = prefService.get<String>(suuntoRefreshTokenTag);
+      localToken.accessToken =
+          preloadedAccessToken ?? await _secureTokenStorage.read(suuntoAccessTokenTag);
+      localToken.refreshToken = await _secureTokenStorage.read(suuntoRefreshTokenTag);
       // localToken.expiresAt = prefService.get<int>('expire') * 1000; // To get in ms
-      localToken.expiresAt = prefService.get<int>(suuntoExpiresAtTag);
+      localToken.expiresAt = int.tryParse(await _secureTokenStorage.read(suuntoExpiresAtTag) ?? '');
 
       // load the data into Get
       await registerToken(localToken.accessToken, localToken.refreshToken, localToken.expiresAt);
@@ -70,7 +74,7 @@ mixin Auth {
     }
 
     if (localToken.expiresAt != null) {
-      final dateExpired = DateTime.fromMillisecondsSinceEpoch(localToken.expiresAt!);
+      final dateExpired = DateTime.fromMillisecondsSinceEpoch(localToken.expiresAt! * 1000);
       final details =
           '${dateExpired.day.toString()}/${dateExpired.month.toString()} '
           '${dateExpired.hour.toString()} hours';
@@ -133,15 +137,58 @@ mixin Auth {
     );
   }
 
-  Future<bool> hasValidToken() async {
-    final prefService = Get.find<BasePrefService>();
-    String? accessToken = prefService.get<String>(suuntoAccessTokenTag);
-    if (accessToken == null || accessToken.isEmpty) {
+  Future<bool> hasValidToken([String? clientId, String? secret, String? subscriptionKey]) async {
+    final String? accessToken = await _secureTokenStorage.read(suuntoAccessTokenTag);
+    if (accessToken == null || accessToken.isEmpty || accessToken == "null") {
       return false;
     }
-    final SuuntoToken tokenStored = await _getStoredToken();
-    accessToken = tokenStored.accessToken;
-    return (accessToken?.length ?? 0) > 0;
+    final SuuntoToken tokenStored = await _getStoredToken(preloadedAccessToken: accessToken);
+    final resolvedToken = tokenStored.accessToken;
+    if (resolvedToken == null || resolvedToken.isEmpty || resolvedToken == "null") {
+      return false;
+    }
+
+    if (!_isTokenExpired(tokenStored)) {
+      return true;
+    }
+
+    // Token is expired. Try silent refresh if refresh token and credentials are available.
+    final effectiveClientId = clientId ?? (this is Suunto ? (this as Suunto).clientId : null);
+    final effectiveSecret = secret ?? (this is Suunto ? (this as Suunto).secret : null);
+    final effectiveSubscriptionKey =
+        subscriptionKey ?? (this is Suunto ? (this as Suunto).subscriptionKey : null);
+    final refreshToken = tokenStored.refreshToken;
+
+    if (effectiveClientId != null &&
+        effectiveSecret != null &&
+        effectiveSubscriptionKey != null &&
+        refreshToken != null &&
+        refreshToken.isNotEmpty &&
+        refreshToken != "0" &&
+        refreshToken != "null") {
+      debugPrint('Suunto access token expired, attempting silent refresh');
+      final refreshAnswer = await _getNewAccessToken(
+        effectiveClientId,
+        effectiveSecret,
+        tokenStored,
+        effectiveSubscriptionKey,
+      );
+      if (refreshAnswer.statusCode != null &&
+          refreshAnswer.statusCode! >= 200 &&
+          refreshAnswer.statusCode! < 300 &&
+          refreshAnswer.accessToken != null &&
+          refreshAnswer.accessToken!.isNotEmpty) {
+        await _saveToken(
+          refreshAnswer.accessToken,
+          refreshAnswer.refreshToken ?? refreshToken,
+          refreshAnswer.expiresAt,
+        );
+        debugPrint('Suunto token refreshed successfully in hasValidToken');
+        return true;
+      }
+    }
+
+    return false;
   }
 
   /// Do SUUNTO Authentication.
@@ -190,7 +237,7 @@ mixin Auth {
     }
 
     // Check token
-    if (token == "null" || token == null) {
+    if (token == "null" || token == null || token.isEmpty) {
       debugPrint('Doing a new authorization');
       isAuthOk = await _newAuthorization(clientId, secret);
     } else {
@@ -305,12 +352,12 @@ mixin Auth {
     return (answer);
   }
 
-  /// Return true the expiry date is passed
+  /// Return true if the expiry date is passed or within the clock skew window.
   ///
   /// Otherwise return false
   ///
   /// including when there is no token yet
-  bool _isTokenExpired(SuuntoToken token) {
+  bool _isTokenExpired(SuuntoToken token, {int clockSkewSeconds = 60}) {
     debugPrint(
       ' current time in ms ${DateTime.now().millisecondsSinceEpoch ~/ 1000}'
       ' exp. time: ${token.expiresAt}',
@@ -321,7 +368,7 @@ mixin Auth {
       return false;
     }
 
-    if (token.expiresAt! * 1000 < DateTime.now().millisecondsSinceEpoch) {
+    if ((token.expiresAt! - clockSkewSeconds) * 1000 < DateTime.now().millisecondsSinceEpoch) {
       return true;
     } else {
       return false;
@@ -341,6 +388,7 @@ mixin Auth {
     // If header is "empty"
     if (header.containsKey('88')) {
       debugPrint('Access token seems to be already cleared');
+      await _saveToken(null, null, null);
       return true;
     }
 
@@ -348,15 +396,20 @@ mixin Auth {
 
     debugPrint('request $deAuthorizeUrl');
     bool success = false;
-    final response = await http.post(Uri.parse(deAuthorizeUrl), headers: header);
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      debugPrint('DeAuthorize done');
-      debugPrint('response ${response.body}');
-      success = true;
-    } else {
-      debugPrint('Error while deauthorizing');
+    try {
+      final response = await http.post(Uri.parse(deAuthorizeUrl), headers: header);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        debugPrint('DeAuthorize done');
+        debugPrint('response ${response.body}');
+        success = true;
+      } else {
+        debugPrint('Error while deauthorizing: ${response.statusCode}');
+      }
+    } catch (e) {
+      debugPrint('Exception while deauthorizing: $e');
+    } finally {
+      await _saveToken(null, null, null);
     }
-    await _saveToken(null, null, null);
 
     return success;
   }
